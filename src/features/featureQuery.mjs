@@ -100,6 +100,68 @@ function lookupCoverageList(coverageList, contextParams) {
     return lookupList;
 }
 
+function contextGlyph(contextParams, offset) {
+    const value = contextParams.get(offset);
+    if (Number.isInteger(value)) return value;
+    if (value && (value.id === 11 || value.id === 12)) return value.substitution;
+}
+
+function matchesGlyphClasses(layout, contextParams, classes, definition, start, step = 1) {
+    return classes.every((expected, index) => {
+        const glyphIndex = contextGlyph(contextParams, start + index * step);
+        return glyphIndex !== undefined && (definition ? layout.getGlyphClass(definition, glyphIndex) || 0 : 0) === expected;
+    });
+}
+
+function classChainSingleReplacement(layout, lookup, glyphIndex) {
+    for (const entry of lookup.subtables) {
+        const subtable = entry.extension || entry;
+        if (!subtable.coverage) continue;
+        const index = layout.getCoverageIndex(subtable.coverage, glyphIndex);
+        if (!(index >= 0)) continue;
+
+        if (lookup.lookupFlag) throw new Error('Unsupported nested OpenType lookup flags in class-based substitution');
+        const type = entry.lookupType || lookup.lookupType;
+        if (type === 1 && subtable.substFormat === 1) return (glyphIndex + subtable.deltaGlyphId) & 0xffff;
+        if (type === 1 && subtable.substFormat === 2) return subtable.substitute[index];
+        if (type === 2 && subtable.substFormat === 1 && subtable.sequences[index].length === 1) {
+            return subtable.sequences[index][0];
+        }
+        throw new Error('Unsupported nested OpenType lookup in class-based substitution');
+    }
+    return glyphIndex;
+}
+
+/**
+ * Handle chaining context substitution - format 2 (glyph classes).
+ * The current shaper can apply one replacement glyph per input token.
+ * Return undefined for no match, or the original glyph for a matching no-op.
+ */
+function chainingSubstitutionFormat2(contextParams, subtable, lookupFlag) {
+    const layout = this.font.substitution;
+    const first = contextGlyph(contextParams, 0);
+    if (first === undefined || !(layout.getCoverageIndex(subtable.coverage, first) >= 0)) return;
+    const inputClass = layout.getGlyphClass(subtable.inputClassDef, first);
+    const rules = subtable.chainClassSet[inputClass] || [];
+    if (rules.length && lookupFlag) throw new Error('Unsupported OpenType lookup flags in class-based substitution');
+
+    for (const rule of rules) {
+        if (!matchesGlyphClasses(layout, contextParams, rule.backtrack, subtable.backtrackClassDef, -1, -1) ||
+            !matchesGlyphClasses(layout, contextParams, rule.input, subtable.inputClassDef, 1) ||
+            !matchesGlyphClasses(layout, contextParams, rule.lookahead, subtable.lookaheadClassDef, rule.input.length + 1)) {
+            continue;
+        }
+
+        if (rule.input.length) throw new Error('Unsupported multi-glyph input in OpenType class-based substitution');
+        let glyphIndex = first;
+        for (const { sequenceIndex, lookupListIndex } of rule.lookupRecords) {
+            if (sequenceIndex !== 0) throw new Error('Invalid OpenType class-based substitution position');
+            glyphIndex = classChainSingleReplacement(layout, this.getLookupByIndex(lookupListIndex), glyphIndex);
+        }
+        return glyphIndex;
+    }
+}
+
 /**
  * Handle chaining context substitution - format 3
  * @param {ContextParams} contextParams context params to lookup
@@ -402,7 +464,7 @@ FeatureQuery.prototype.getSubstitutionType = function(lookupTable, subtable) {
  * @param {any} lookupTable lookup table
  * @param {any} subtable subtable
  */
-FeatureQuery.prototype.getLookupMethod = function(lookupTable, subtable) {
+FeatureQuery.prototype.getLookupMethod = function(lookupTable, subtable, lookupFlag = lookupTable.lookupFlag) {
     let substitutionType = this.getSubstitutionType(lookupTable, subtable);
     switch (substitutionType) {
         case '11':
@@ -413,6 +475,8 @@ FeatureQuery.prototype.getLookupMethod = function(lookupTable, subtable) {
             return glyphIndex => singleSubstitutionFormat2.apply(
                 this, [glyphIndex, subtable]
             );
+        case '62':
+            return contextParams => chainingSubstitutionFormat2.call(this, contextParams, subtable, lookupFlag);
         case '63':
             return contextParams => chainingSubstitutionFormat3.apply(
                 this, [contextParams, subtable]
@@ -483,7 +547,7 @@ FeatureQuery.prototype.lookupFeature = function (query) {
     );
     const lookups = this.getFeatureLookups(feature);
     const substitutions = [].concat(contextParams.context);
-    for (let l = 0; l < lookups.length; l++) {
+    lookupLoop: for (let l = 0; l < lookups.length; l++) {
         const lookupTable = lookups[l];
         const subtables = this.getLookupSubtables(lookupTable);
         for (let s = 0; s < subtables.length; s++) {
@@ -494,7 +558,8 @@ FeatureQuery.prototype.lookupFeature = function (query) {
             if (substType === '71') {
                 // This is an extension subtable, so lookup the target subtable
                 substType = this.getSubstitutionType(subtable, subtable.extension);
-                lookup = this.getLookupMethod(subtable, subtable.extension);
+                // The extension inherits the enclosing lookup's flags.
+                lookup = this.getLookupMethod(subtable, subtable.extension, lookupTable.lookupFlag);
                 subtable = subtable.extension;
             } else {
                 lookup = this.getLookupMethod(lookupTable, subtable);
@@ -516,6 +581,19 @@ FeatureQuery.prototype.lookupFeature = function (query) {
                         substitutions.splice(currentIndex, 1, new SubstitutionAction({
                             id: 12, tag: query.tag, substitution
                         }));
+                    }
+                    break;
+                case '62':
+                    substitution = lookup(contextParams);
+                    if (substitution !== undefined) {
+                        if (substitution !== contextGlyph(contextParams, 0)) {
+                            substitutions.splice(currentIndex, 1, new SubstitutionAction({
+                                id: 12, tag: query.tag, substitution
+                            }));
+                            contextParams = new ContextParams(substitutions, currentIndex);
+                        }
+                        // A matching no-op also takes precedence over later subtables.
+                        continue lookupLoop;
                     }
                     break;
                 case '63':
