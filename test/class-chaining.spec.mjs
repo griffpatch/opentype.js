@@ -1,8 +1,8 @@
 import assert from 'assert';
 import { Font, Glyph, Path } from '../src/opentype.mjs';
 
-describe('class-based chaining substitution (GSUB lookup type 6, format 2)', function() {
-    const glyphs = ['.notdef', 'a', 'b', 'c', 'a.alt', 'x'].map((name, index) => new Glyph({
+describe('chained glyph substitution (GSUB lookup type 6)', function() {
+    const glyphs = ['.notdef', 'a', 'b', 'c', 'a.alt', 'x', '\u0301', '\u0300'].map((name, index) => new Glyph({
         name, index, unicode: name.length === 1 ? name.charCodeAt(0) : undefined, advanceWidth: 400, path: new Path()
     }));
     const coverage = { format: 2, ranges: [{ start: 1, end: 1, index: 0 }] };
@@ -51,8 +51,24 @@ describe('class-based chaining substitution (GSUB lookup type 6, format 2)', fun
         const extension = lookups[0].subtables[0];
         lookups[0] = { lookupType: 7, lookupFlag: 0, subtables: [{ substFormat: 1, lookupType: 6, extension }] };
         assert.deepStrictEqual(glyphNames(font, 'xab'), ['x', 'a.alt', 'b']);
-        lookups[0].lookupFlag = 8;
+        lookups[0].lookupFlag = 2;
         assert.throws(() => glyphNames(font, 'xab'), /Unsupported OpenType lookup flags/);
+    });
+
+    it('skips only marks outside the filtering set when matching both sides of a glyph', function() {
+        const extension = lookups[0].subtables[0];
+        lookups[0] = {
+            lookupType: 7, lookupFlag: 0x0010, markFilteringSet: 0,
+            subtables: [{ substFormat: 1, lookupType: 6, extension }]
+        };
+        lookups[1].lookupFlag = 0x0010;
+        lookups[1].markFilteringSet = 0;
+        font.tables.gdef = {
+            classDef: { format: 1, startGlyph: 6, classes: [3, 3] },
+            markGlyphSets: [{ format: 1, glyphs: [7] }]
+        };
+        assert.deepStrictEqual(glyphNames(font, 'x\u0301a\u0301b'), ['x', '\u0301', 'a.alt', '\u0301', 'b']);
+        assert.deepStrictEqual(glyphNames(font, 'xa\u0300b'), ['x', 'a', '\u0300', 'b']);
     });
 
     it('rejects a glyph expansion only when its rule matches', function() {
@@ -61,5 +77,16 @@ describe('class-based chaining substitution (GSUB lookup type 6, format 2)', fun
         };
         assert.deepStrictEqual(glyphNames(font, 'ac'), ['a', 'c']);
         assert.throws(() => glyphNames(font, 'xab'), /Unsupported nested OpenType lookup/);
+    });
+
+    it('matches explicit glyphs across ignored marks and rejects later replacements only on a match', function() {
+        const glyphRule = { ...rule, backtrack: [5], input: [2], lookahead: [3] };
+        lookups[0].lookupFlag = lookups[1].lookupFlag = 0x0008;
+        lookups[0].subtables = [{ substFormat: 1, coverage, chainRuleSets: [[glyphRule]] }];
+        font.tables.gdef = { classDef: { format: 1, startGlyph: 6, classes: [3, 3] } };
+        assert.deepStrictEqual(glyphNames(font, 'x\u0301ab\u0301c'), ['x', '\u0301', 'a.alt', 'b', '\u0301', 'c']);
+        glyphRule.lookupRecords = [{ sequenceIndex: 1, lookupListIndex: 1 }];
+        assert.deepStrictEqual(glyphNames(font, 'xac'), ['x', 'a', 'c']);
+        assert.throws(() => glyphNames(font, 'xabc'), /Unsupported OpenType chained substitution at a later glyph/);
     });
 });

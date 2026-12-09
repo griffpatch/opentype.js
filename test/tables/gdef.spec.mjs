@@ -77,4 +77,15 @@ describe('tables/gdef.mjs', function() {
     it('can parse a GDEF table', function() {
         assert.deepEqual(table, gdef.parse(unhex(data)));
     });
+
+    it('reads 32-bit coverage offsets from a mark glyph sets table', function() {
+        const data =
+            '00 01 00 02 00 00 00 00 00 00 00 00 00 0e ' +
+            '00 01 00 02 00 00 00 0c 00 00 00 12 ' +
+            '00 01 00 01 00 06 00 01 00 01 00 07';
+        assert.deepStrictEqual(gdef.parse(unhex(data)).markGlyphSets, [
+            { format: 1, glyphs: [6] },
+            { format: 1, glyphs: [7] }
+        ]);
+    });
 });

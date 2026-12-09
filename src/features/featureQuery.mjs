@@ -5,6 +5,10 @@
 import { ContextParams } from '../tokenizer.mjs';
 import { isTashkeelArabicChar } from '../char.mjs';
 
+const IGNORE_MARKS = 0x0008;
+const USE_MARK_FILTERING_SET = 0x0010;
+const SUPPORTED_CHAIN_FLAGS = IGNORE_MARKS | USE_MARK_FILTERING_SET;
+
 /**
  * Create feature query instance
  * @param {Font} font opentype font instance
@@ -106,57 +110,91 @@ function contextGlyph(contextParams, offset) {
     if (value && (value.id === 11 || value.id === 12)) return value.substitution;
 }
 
-function matchesGlyphClasses(layout, contextParams, classes, definition, start, step = 1) {
-    return classes.every((expected, index) => {
-        const glyphIndex = contextGlyph(contextParams, start + index * step);
-        return glyphIndex !== undefined && (definition ? layout.getGlyphClass(definition, glyphIndex) || 0 : 0) === expected;
-    });
+// Return the next offset after matching, because filtered marks consume no context positions.
+function matchGlyphSequence(contextParams, sequence, offset, step, skipGlyph, valueForGlyph) {
+    for (const expected of sequence) {
+        let glyphIndex;
+        do {
+            glyphIndex = contextGlyph(contextParams, offset);
+            offset += step;
+        } while (glyphIndex !== undefined && skipGlyph && skipGlyph(glyphIndex));
+
+        if (glyphIndex === undefined || valueForGlyph(glyphIndex) !== expected) return;
+    }
+    return offset;
 }
 
-function classChainSingleReplacement(layout, lookup, glyphIndex) {
+function chainSingleReplacement(layout, lookup, glyphIndex) {
     for (const entry of lookup.subtables) {
         const subtable = entry.extension || entry;
         if (!subtable.coverage) continue;
         const index = layout.getCoverageIndex(subtable.coverage, glyphIndex);
         if (!(index >= 0)) continue;
 
-        if (lookup.lookupFlag) throw new Error('Unsupported nested OpenType lookup flags in class-based substitution');
+        // These nested lookups match only the current glyph, so there are no marks in the context to filter.
+        if (lookup.lookupFlag & ~SUPPORTED_CHAIN_FLAGS) {
+            throw new Error('Unsupported nested OpenType lookup flags in chained substitution');
+        }
         const type = entry.lookupType || lookup.lookupType;
         if (type === 1 && subtable.substFormat === 1) return (glyphIndex + subtable.deltaGlyphId) & 0xffff;
         if (type === 1 && subtable.substFormat === 2) return subtable.substitute[index];
         if (type === 2 && subtable.substFormat === 1 && subtable.sequences[index].length === 1) {
             return subtable.sequences[index][0];
         }
-        throw new Error('Unsupported nested OpenType lookup in class-based substitution');
+        throw new Error('Unsupported nested OpenType lookup in chained substitution');
     }
     return glyphIndex;
 }
 
 /**
- * Handle chaining context substitution - format 2 (glyph classes).
- * The current shaper can apply one replacement glyph per input token.
- * Return undefined for no match, or the original glyph for a matching no-op.
+ * Match explicit glyphs (format 1) or glyph classes (format 2).
+ * The shaper can substitute the current token. An unmatched rule and a matched
+ * rule that leaves the glyph unchanged have different subtable precedence.
  */
-function chainingSubstitutionFormat2(contextParams, subtable, lookupFlag) {
+function chainingSubstitution(contextParams, subtable, { lookupFlag, markFilteringSet }) {
     const layout = this.font.substitution;
     const first = contextGlyph(contextParams, 0);
-    if (first === undefined || !(layout.getCoverageIndex(subtable.coverage, first) >= 0)) return;
-    const inputClass = layout.getGlyphClass(subtable.inputClassDef, first);
-    const rules = subtable.chainClassSet[inputClass] || [];
-    if (rules.length && lookupFlag) throw new Error('Unsupported OpenType lookup flags in class-based substitution');
+    if (first === undefined) return;
+    const covered = layout.getCoverageIndex(subtable.coverage, first);
+    if (!(covered >= 0)) return;
+    const byClass = subtable.substFormat === 2;
+    const rules = byClass
+        ? subtable.chainClassSet[layout.getGlyphClass(subtable.inputClassDef, first)]
+        : subtable.chainRuleSets[covered];
+    if (!rules || !rules.length) return;
+    if (lookupFlag & ~SUPPORTED_CHAIN_FLAGS) throw new Error('Unsupported OpenType lookup flags in chained substitution');
 
+    let skipGlyph;
+    if (lookupFlag & SUPPORTED_CHAIN_FLAGS) {
+        const { classDef, markGlyphSets } = this.font.tables.gdef || {};
+        const ignoreMarks = lookupFlag & IGNORE_MARKS;
+        const set = markGlyphSets && markGlyphSets[markFilteringSet];
+        if (!classDef || (!ignoreMarks && !set)) throw new Error('Missing OpenType mark definitions in chained substitution');
+        skipGlyph = glyphIndex => layout.getGlyphClass(classDef, glyphIndex) === 3 &&
+            (ignoreMarks || layout.getCoverageIndex(set, glyphIndex) < 0);
+    }
+
+    const valueFor = definition => glyphIndex => {
+        if (!byClass) return glyphIndex;
+        return definition ? layout.getGlyphClass(definition, glyphIndex) || 0 : 0;
+    };
+    const backtrackValue = valueFor(subtable.backtrackClassDef);
+    const inputValue = valueFor(subtable.inputClassDef);
+    const lookaheadValue = valueFor(subtable.lookaheadClassDef);
     for (const rule of rules) {
-        if (!matchesGlyphClasses(layout, contextParams, rule.backtrack, subtable.backtrackClassDef, -1, -1) ||
-            !matchesGlyphClasses(layout, contextParams, rule.input, subtable.inputClassDef, 1) ||
-            !matchesGlyphClasses(layout, contextParams, rule.lookahead, subtable.lookaheadClassDef, rule.input.length + 1)) {
+        if (matchGlyphSequence(contextParams, rule.backtrack, -1, -1, skipGlyph, backtrackValue) === undefined) {
+            continue;
+        }
+        const next = matchGlyphSequence(contextParams, rule.input, 1, 1, skipGlyph, inputValue);
+        if (next === undefined ||
+            matchGlyphSequence(contextParams, rule.lookahead, next, 1, skipGlyph, lookaheadValue) === undefined) {
             continue;
         }
 
-        if (rule.input.length) throw new Error('Unsupported multi-glyph input in OpenType class-based substitution');
         let glyphIndex = first;
         for (const { sequenceIndex, lookupListIndex } of rule.lookupRecords) {
-            if (sequenceIndex !== 0) throw new Error('Invalid OpenType class-based substitution position');
-            glyphIndex = classChainSingleReplacement(layout, this.getLookupByIndex(lookupListIndex), glyphIndex);
+            if (sequenceIndex !== 0) throw new Error('Unsupported OpenType chained substitution at a later glyph');
+            glyphIndex = chainSingleReplacement(layout, this.getLookupByIndex(lookupListIndex), glyphIndex);
         }
         return glyphIndex;
     }
@@ -464,7 +502,7 @@ FeatureQuery.prototype.getSubstitutionType = function(lookupTable, subtable) {
  * @param {any} lookupTable lookup table
  * @param {any} subtable subtable
  */
-FeatureQuery.prototype.getLookupMethod = function(lookupTable, subtable, lookupFlag = lookupTable.lookupFlag) {
+FeatureQuery.prototype.getLookupMethod = function(lookupTable, subtable, parentLookup = lookupTable) {
     let substitutionType = this.getSubstitutionType(lookupTable, subtable);
     switch (substitutionType) {
         case '11':
@@ -475,8 +513,9 @@ FeatureQuery.prototype.getLookupMethod = function(lookupTable, subtable, lookupF
             return glyphIndex => singleSubstitutionFormat2.apply(
                 this, [glyphIndex, subtable]
             );
+        case '61':
         case '62':
-            return contextParams => chainingSubstitutionFormat2.call(this, contextParams, subtable, lookupFlag);
+            return contextParams => chainingSubstitution.call(this, contextParams, subtable, parentLookup);
         case '63':
             return contextParams => chainingSubstitutionFormat3.apply(
                 this, [contextParams, subtable]
@@ -559,7 +598,7 @@ FeatureQuery.prototype.lookupFeature = function (query) {
                 // This is an extension subtable, so lookup the target subtable
                 substType = this.getSubstitutionType(subtable, subtable.extension);
                 // The extension inherits the enclosing lookup's flags.
-                lookup = this.getLookupMethod(subtable, subtable.extension, lookupTable.lookupFlag);
+                lookup = this.getLookupMethod(subtable, subtable.extension, lookupTable);
                 subtable = subtable.extension;
             } else {
                 lookup = this.getLookupMethod(lookupTable, subtable);
@@ -583,6 +622,7 @@ FeatureQuery.prototype.lookupFeature = function (query) {
                         }));
                     }
                     break;
+                case '61':
                 case '62':
                     substitution = lookup(contextParams);
                     if (substitution !== undefined) {
